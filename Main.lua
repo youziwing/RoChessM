@@ -26,6 +26,15 @@ local SECOND_MOVE_ENABLED = true
 local MAX_STOCKFISH = false
 local SHOW_OUT_OF_TURN = false
 local AUTO_MOVE = false
+local AUTO_START_FILE = "rochess_auto_start.json"
+local AUTO_START_AUTO_MOVE = false
+pcall(function()
+    if isfile(AUTO_START_FILE) then
+        local saved = HttpService:JSONDecode(readfile(AUTO_START_FILE))
+        AUTO_START_AUTO_MOVE = saved and saved.auto_start == true or false
+    end
+end)
+AUTO_MOVE = AUTO_START_AUTO_MOVE
 local AUTO_MOVE_HOTKEY = 114 -- F3 for Matcha iskeypressed
 local autoMoveKeyWasDown = false
 local AUTO_MOVE_DELAY_ENABLED = true
@@ -520,6 +529,12 @@ local function setupInterfaceChoice()
         SHOW_OUT_OF_TURN = value
         analysisRefreshRequested = true
     end})
+    game:AddToggle({Title="Auto-start auto-move", Default=AUTO_START_AUTO_MOVE, Callback=function(value)
+        AUTO_START_AUTO_MOVE = value == true
+        pcall(function()
+            writefile(AUTO_START_FILE, HttpService:JSONEncode({auto_start=AUTO_START_AUTO_MOVE}))
+        end)
+    end})
     game:AddSlider({Title="Auto-move minimum delay", Min=0.01, Max=1.00, Step=0.01, Default=AUTO_MOVE_MIN_DELAY, Callback=function(value)
         AUTO_MOVE_MIN_DELAY = math.max(0.01, math.min(AUTO_MOVE_MAX_DELAY, tonumber(value) or AUTO_MOVE_MIN_DELAY))
     end})
@@ -528,6 +543,7 @@ local function setupInterfaceChoice()
     end})
     local actions = gameTab:AddIsland({Title="Actions", Description="Game and position controls"})
     actions:AddButton({Title="New Game", ButtonText="Reset", Callback=function()
+        clearCachedFen()
         if not colorManualOverride then
             AUTO_DETECT_COLOR = true
             colorCandidate, colorCandidateCount = nil, 0
@@ -773,6 +789,7 @@ if not useCustomUI and UI and UI.AddTab then
             print("[Chess Detect] Calibration reset to default")
         end)
         settings:Button("New Game", function()
+            clearCachedFen()
             newGameRequested = true
         end)
         settings:Button("Use RoChess UI next launch", function()
@@ -1370,6 +1387,11 @@ local function saveCachedFen(fen)
     if ok then lastCachedFen = fen end
 end
 
+local function clearCachedFen()
+    pcall(function() if isfile(POSITION_CACHE_FILE) then delfile(POSITION_CACHE_FILE) end end)
+    lastCachedFen = nil
+end
+
 local function recordPosition(snapshot)
     local fen = makeFen(snapshot, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
     local premove = isPremovePosition(whiteToMove)
@@ -1490,7 +1512,7 @@ whiteToMove = startedAfterOpening and (PLAY_AS == "White") or (not startedAfterO
 local halfmove, fullmove = 0, startedAfterOpening and 2 or 1
 
 local cachedFen = loadCachedFen()
-if cachedFen then
+if cachedFen and not isStartingPosition(previous) then
     local okCache, cachedPieces, cachedWhiteToMove, cachedRights, cachedEp, cachedHalf, cachedFull = pcall(fenPieces, cachedFen)
     if okCache then
         local matches, count, cachedCount = true, 0, 0
