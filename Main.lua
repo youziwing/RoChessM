@@ -28,10 +28,14 @@ local SHOW_OUT_OF_TURN = false
 local AUTO_MOVE = false
 local AUTO_MOVE_HOTKEY = 114 -- F3 for Matcha iskeypressed
 local autoMoveKeyWasDown = false
+local AUTO_MOVE_DELAY_ENABLED = true
+local AUTO_MOVE_DELAY_HOTKEY = 115 -- F4 for Matcha iskeypressed
+local autoMoveDelayKeyWasDown = false
 local gameOverLatched = false
-local AUTO_MOVE_DELAY = 0.20
 local AUTO_MOVE_ARROW_HOLD = 0.30
 local AUTO_MOVE_CONFIRM_WAIT = 2.0
+local AUTO_MOVE_MIN_DELAY = 0.05
+local AUTO_MOVE_MAX_DELAY = 0.58
 local analysisRefreshRequested = false
 local TARGET_ELO = nil
 local OPENING_NAME = "Automatic"
@@ -71,13 +75,17 @@ local cachedRank1, cachedFile1
 local arrows = {}
 local startupSplash
 local startupSplashSubtitle
+local startupSplashDelayStatus
 local startupSplashMenuHint
+local startupSplashShiftHint
 
 local function showAutoMoveSplash(enabled)
     pcall(function()
         if startupSplash then startupSplash:Remove() end
         if startupSplashSubtitle then startupSplashSubtitle:Remove() end
+        if startupSplashDelayStatus then startupSplashDelayStatus:Remove() end
         if startupSplashMenuHint then startupSplashMenuHint:Remove() end
+        if startupSplashShiftHint then startupSplashShiftHint:Remove() end
         startupSplash = Drawing.new("Text")
         startupSplashSubtitle = Drawing.new("Text")
         startupSplashMenuHint = Drawing.new("Text")
@@ -92,20 +100,38 @@ local function showAutoMoveSplash(enabled)
         startupSplash.Outline = true
         startupSplash.Center = false
         startupSplash.Visible = true
+        startupSplashDelayStatus = Drawing.new("Text")
+        startupSplashDelayStatus.Text = AUTO_MOVE_DELAY_ENABLED and "DELAY ON" or "DELAY OFF"
+        startupSplashDelayStatus.Position = Vector2.new(x, 145)
+        startupSplashDelayStatus.Size = 17
+        startupSplashDelayStatus.Color = AUTO_MOVE_DELAY_ENABLED
+            and Color3.fromRGB(40, 255, 95)
+            or Color3.fromRGB(255, 70, 70)
+        startupSplashDelayStatus.Outline = true
+        startupSplashDelayStatus.Center = false
+        startupSplashDelayStatus.Visible = true
         startupSplashSubtitle.Text = "F3 TO TURN ON/OFF"
-        startupSplashSubtitle.Position = Vector2.new(x, 145)
+        startupSplashSubtitle.Position = Vector2.new(x, 168)
         startupSplashSubtitle.Size = 19
         startupSplashSubtitle.Color = Color3.fromRGB(235, 235, 235)
         startupSplashSubtitle.Outline = true
         startupSplashSubtitle.Center = false
         startupSplashSubtitle.Visible = true
-        startupSplashMenuHint.Text = "RIGHT SHIFT = MENU"
-        startupSplashMenuHint.Position = Vector2.new(x, 170)
+        startupSplashMenuHint.Text = "F4 = DELAY ON/OFF"
+        startupSplashMenuHint.Position = Vector2.new(x, 193)
         startupSplashMenuHint.Size = 19
         startupSplashMenuHint.Color = Color3.fromRGB(235, 235, 235)
         startupSplashMenuHint.Outline = true
         startupSplashMenuHint.Center = false
         startupSplashMenuHint.Visible = true
+        startupSplashShiftHint = Drawing.new("Text")
+        startupSplashShiftHint.Text = "RIGHT SHIFT = MENU"
+        startupSplashShiftHint.Position = Vector2.new(x, 218)
+        startupSplashShiftHint.Size = 19
+        startupSplashShiftHint.Color = Color3.fromRGB(235, 235, 235)
+        startupSplashShiftHint.Outline = true
+        startupSplashShiftHint.Center = false
+        startupSplashShiftHint.Visible = true
         task.delay(6, function()
             if startupSplash then
                 pcall(function() startupSplash:Remove() end)
@@ -115,12 +141,27 @@ local function showAutoMoveSplash(enabled)
                 pcall(function() startupSplashSubtitle:Remove() end)
                 startupSplashSubtitle = nil
             end
+            if startupSplashDelayStatus then
+                pcall(function() startupSplashDelayStatus:Remove() end)
+                startupSplashDelayStatus = nil
+            end
             if startupSplashMenuHint then
                 pcall(function() startupSplashMenuHint:Remove() end)
                 startupSplashMenuHint = nil
             end
+            if startupSplashShiftHint then
+                pcall(function() startupSplashShiftHint:Remove() end)
+                startupSplashShiftHint = nil
+            end
         end)
     end)
+end
+
+local function autoMoveWait(minimum, maximum)
+    if not AUTO_MOVE_DELAY_ENABLED then return 0 end
+    local delay = minimum + math.random() * math.max(0, maximum - minimum)
+    task.wait(delay)
+    return delay
 end
 
 local function gameOverDetected()
@@ -162,6 +203,8 @@ local CUSTOM_UI_CHOICE_FILE = "rochess_ui_choice.json"
 local useCustomUI = false
 local customUI = nil
 local CALIBRATION_FILE = "rochess_calibration.json"
+local POSITION_CACHE_FILE = "rochess_position_cache.json"
+local lastCachedFen = nil
 local calibrationSignature = nil
 local calibrationSaved = false
 local calibrationOffsetX = 0
@@ -476,6 +519,12 @@ local function setupInterfaceChoice()
     game:AddToggle({Title="Premove", Default=SHOW_OUT_OF_TURN, Callback=function(value)
         SHOW_OUT_OF_TURN = value
         analysisRefreshRequested = true
+    end})
+    game:AddSlider({Title="Auto-move minimum delay", Min=0.01, Max=1.00, Step=0.01, Default=AUTO_MOVE_MIN_DELAY, Callback=function(value)
+        AUTO_MOVE_MIN_DELAY = math.max(0.01, math.min(AUTO_MOVE_MAX_DELAY, tonumber(value) or AUTO_MOVE_MIN_DELAY))
+    end})
+    game:AddSlider({Title="Auto-move maximum delay", Min=0.01, Max=2.00, Step=0.01, Default=AUTO_MOVE_MAX_DELAY, Callback=function(value)
+        AUTO_MOVE_MAX_DELAY = math.max(AUTO_MOVE_MIN_DELAY, math.min(2.00, tonumber(value) or AUTO_MOVE_MAX_DELAY))
     end})
     local actions = gameTab:AddIsland({Title="Actions", Description="Game and position controls"})
     actions:AddButton({Title="New Game", ButtonText="Reset", Callback=function()
@@ -1125,6 +1174,18 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
         end
     end
     if not movingToken then return end
+    local delayMin = AUTO_MOVE_MIN_DELAY
+    local delayMax = AUTO_MOVE_MAX_DELAY
+    for token, square in pairs(before) do
+        if square == toSquare and pieceTypes[token]
+            and pieceTypes[token]:sub(1, 5) ~= selectedSide then
+            -- Captures are the most obvious/urgent moves, so use the fast
+            -- portion of the user's configured delay range.
+            delayMax = AUTO_MOVE_MIN_DELAY
+                + (AUTO_MOVE_MAX_DELAY - AUTO_MOVE_MIN_DELAY) * 0.35
+            break
+        end
+    end
     local function click(center)
         if type(setrobloxinput) == "function" then pcall(setrobloxinput, true) end
         local x = math.floor(center.X + calibrationOffsetX)
@@ -1136,11 +1197,12 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
         mousemoveabs(x - 2, y - 1)
         task.wait(0.01)
         mousemoveabs(x, y)
-        task.wait(AUTO_MOVE_DELAY)
+        local usedDelay = autoMoveWait(delayMin, delayMax)
         -- mouse1click is the reliable Matcha hit-test path.  The separate
         -- press/release pair can use a stale GUI target after mousemoveabs.
         mouse1click()
         task.wait(0.05)
+        return usedDelay
     end
     click(centerFrom)
     local target = centerTo
@@ -1286,6 +1348,28 @@ local function positionKey(fen)
     return tostring(fen):match("^(%S+ %S+ %S+ %S+)") or tostring(fen)
 end
 
+local function loadCachedFen()
+    local result
+    pcall(function()
+        if isfile(POSITION_CACHE_FILE) then
+            local saved = HttpService:JSONDecode(readfile(POSITION_CACHE_FILE))
+            if type(saved) == "table" and type(saved.fen) == "string" then
+                result = saved.fen
+                lastCachedFen = result
+            end
+        end
+    end)
+    return result
+end
+
+local function saveCachedFen(fen)
+    if type(fen) ~= "string" or fen == "" or fen == lastCachedFen then return end
+    local ok = pcall(function()
+        writefile(POSITION_CACHE_FILE, HttpService:JSONEncode({fen=fen, saved_at=os.time()}))
+    end)
+    if ok then lastCachedFen = fen end
+end
+
 local function recordPosition(snapshot)
     local fen = makeFen(snapshot, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
     local premove = isPremovePosition(whiteToMove)
@@ -1404,6 +1488,35 @@ local awaitingImport = known ~= 32
 
 whiteToMove = startedAfterOpening and (PLAY_AS == "White") or (not startedAfterOpening)
 local halfmove, fullmove = 0, startedAfterOpening and 2 or 1
+
+local cachedFen = loadCachedFen()
+if cachedFen then
+    local okCache, cachedPieces, cachedWhiteToMove, cachedRights, cachedEp, cachedHalf, cachedFull = pcall(fenPieces, cachedFen)
+    if okCache then
+        local matches, count, cachedCount = true, 0, 0
+        local currentSquares = {}
+        for _ in pairs(cachedPieces) do cachedCount = cachedCount + 1 end
+        for _, square in pairs(previous) do
+            count = count + 1
+            currentSquares[square] = true
+            if not cachedPieces[square] then matches = false break end
+        end
+        for square in pairs(cachedPieces) do
+            if not matches or not currentSquares[square] then matches = false break end
+        end
+        if matches and count >= 2 and count == cachedCount then
+            pieceTypes = {}
+            for token, square in pairs(previous) do pieceTypes[token] = cachedPieces[square] end
+            whiteToMove, castlingRights, enPassantTarget = cachedWhiteToMove, cachedRights, cachedEp
+            halfmove, fullmove = cachedHalf, cachedFull
+            known = cachedCount
+            awaitingImport = false
+        end
+    end
+end
+if known == 32 then
+    saveCachedFen(makeFen(previous, pieceTypes, whiteToMove, halfmove, fullmove))
+end
 local initialAnalysisPending = true
 local pendingPromotion = nil
 local analysisRetryAt = 0
@@ -1640,6 +1753,13 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         pcall(function() notify("RoChess", "Auto-move " .. (AUTO_MOVE and "enabled" or "disabled"), 3) end)
     end
     autoMoveKeyWasDown = autoMoveKeyDown
+    local autoMoveDelayKeyDown = false
+    pcall(function() autoMoveDelayKeyDown = iskeypressed(AUTO_MOVE_DELAY_HOTKEY) end)
+    if autoMoveDelayKeyDown and not autoMoveDelayKeyWasDown then
+        AUTO_MOVE_DELAY_ENABLED = not AUTO_MOVE_DELAY_ENABLED
+        showAutoMoveSplash(AUTO_MOVE)
+    end
+    autoMoveDelayKeyWasDown = autoMoveDelayKeyDown
     local gameOver = gameOverDetected()
     if gameOver then
         if not gameOverLatched then
@@ -1836,6 +1956,30 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         continue
     end
     if awaitingImport and success then
+        -- The first post-execution scan can be incomplete while pieces are
+        -- still being recreated. Retry the validated cache on later scans.
+        if cachedFen then
+            local okCache, cachedPieces, cachedWhiteToMove, cachedRights, cachedEp, cachedHalf, cachedFull = pcall(fenPieces, cachedFen)
+            if okCache then
+                local currentSquares, count, cachedCount = {}, 0, 0
+                for _ in pairs(cachedPieces) do cachedCount = cachedCount + 1 end
+                for _, square in pairs(current) do count = count + 1; currentSquares[square] = true end
+                local matches = count == cachedCount
+                for square in pairs(cachedPieces) do if not currentSquares[square] then matches = false; break end end
+                if matches then
+                    pieceTypes = {}
+                    for token, square in pairs(current) do pieceTypes[token] = cachedPieces[square] end
+                    previous = current
+                    whiteToMove, castlingRights, enPassantTarget = cachedWhiteToMove, cachedRights, cachedEp
+                    halfmove, fullmove = cachedHalf, cachedFull
+                    awaitingImport = false
+                    initialAnalysisPending = true
+                    analysisRetryAt = tick()
+                    importStatus = "Cached position restored"
+                end
+            end
+        end
+        if not awaitingImport then continue end
         local candidateTypes, completeStartingBoard = {}, true
         for token, square in pairs(current) do
             candidateTypes[token] = pieceAtStart(square)
@@ -2119,6 +2263,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                 end
                 lastPlayedUci = playedUci
                 local repetitionCount, repetitionKey = recordPosition(confirmed)
+                saveCachedFen(makeFen(confirmed, pieceTypes, whiteToMove, halfmove, fullmove))
                 if repetitionCount >= 2 and (repetitionKey ~= lastRepetitionWarningKey or repetitionCount ~= lastRepetitionWarningCount) then
                     lastRepetitionWarningKey = repetitionKey
                     lastRepetitionWarningCount = repetitionCount
