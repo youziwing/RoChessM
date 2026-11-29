@@ -22,6 +22,7 @@ local API_KEY = ""
 local STRENGTH = "high"
 local PLAY_STYLE = "standard"
 local ENGINE = "stockfish"
+local DEBUG_DETECTION = false
 local SECOND_MOVE_ENABLED = true
 local MAX_STOCKFISH = false
 local SHOW_OUT_OF_TURN = false
@@ -40,6 +41,8 @@ local autoMoveKeyWasDown = false
 local AUTO_MOVE_DELAY_ENABLED = true
 local AUTO_MOVE_DELAY_HOTKEY = 115 -- F4 for Matcha iskeypressed
 local autoMoveDelayKeyWasDown = false
+local lastGameOverCheck = 0
+local gameOverCheckInterval = 0.25
 local gameOverLatched = false
 local AUTO_MOVE_ARROW_HOLD = 0.30
 local AUTO_MOVE_CONFIRM_WAIT = 2.0
@@ -543,7 +546,8 @@ local function setupInterfaceChoice()
     end})
     local actions = gameTab:AddIsland({Title="Actions", Description="Game and position controls"})
     actions:AddButton({Title="New Game", ButtonText="Reset", Callback=function()
-        clearCachedFen()
+        pcall(function() if isfile(POSITION_CACHE_FILE) then delfile(POSITION_CACHE_FILE) end end)
+        lastCachedFen = nil
         if not colorManualOverride then
             AUTO_DETECT_COLOR = true
             colorCandidate, colorCandidateCount = nil, 0
@@ -789,7 +793,8 @@ if not useCustomUI and UI and UI.AddTab then
             print("[Chess Detect] Calibration reset to default")
         end)
         settings:Button("New Game", function()
-            clearCachedFen()
+            pcall(function() if isfile(POSITION_CACHE_FILE) then delfile(POSITION_CACHE_FILE) end end)
+            lastCachedFen = nil
             newGameRequested = true
         end)
         settings:Button("Use RoChess UI next launch", function()
@@ -1222,6 +1227,7 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
         return usedDelay
     end
     click(centerFrom)
+    if DEBUG_DETECTION then print("[DBG Input] Source clicked: " .. tostring(fromSquare)) end
     local target = centerTo
     local legal = false
     local hintDeadline = tick() + 1.0
@@ -1259,8 +1265,10 @@ local function autoMoveBest(fromSquare, toSquare, promotionKind)
             end
         end
     end
+    if DEBUG_DETECTION then print("[DBG Input] Destination hint " .. tostring(toSquare) .. ": " .. tostring(legal)) end
     if not legal then return false end
     click(centerTo)
+    if DEBUG_DETECTION then print("[DBG Input] Destination clicked: " .. tostring(toSquare)) end
     if promotionKind and not clickPromotionChoice(promotionKind, centerTo) then
         return false
     end
@@ -1361,6 +1369,18 @@ local function makeFen(snapshot, pieceTypes, whiteToMove, halfmove, fullmove)
     return table.concat(ranks, "/") .. " " .. (whiteToMove and "w" or "b") .. " " .. rights .. " " .. ep .. " " .. tostring(halfmove) .. " " .. tostring(fullmove)
 end
 
+local function debugDetection(snapshot, label, currentHalfmove, currentFullmove)
+    if not DEBUG_DETECTION then return end
+    local entries = {}
+    for token, square in pairs(snapshot or {}) do
+        entries[#entries + 1] = tostring(square) .. "=" .. tostring(pieceTypes[token] or "?")
+    end
+    table.sort(entries)
+    local fen = makeFen(snapshot, pieceTypes, whiteToMove, currentHalfmove or 0, currentFullmove or 1)
+    print("[DBG Board] " .. tostring(label) .. " pieces=" .. table.concat(entries, ","))
+    print("[DBG FEN] " .. tostring(fen) .. " side=" .. (whiteToMove and "White" or "Black") .. " selected=" .. tostring(PLAY_AS))
+end
+
 local function positionKey(fen)
     return tostring(fen):match("^(%S+ %S+ %S+ %S+)") or tostring(fen)
 end
@@ -1387,11 +1407,6 @@ local function saveCachedFen(fen)
     if ok then lastCachedFen = fen end
 end
 
-local function clearCachedFen()
-    pcall(function() if isfile(POSITION_CACHE_FILE) then delfile(POSITION_CACHE_FILE) end end)
-    lastCachedFen = nil
-end
-
 local function recordPosition(snapshot)
     local fen = makeFen(snapshot, pieceTypes, sideForAnalysis(whiteToMove), halfmove, fullmove)
     local premove = isPremovePosition(whiteToMove)
@@ -1412,6 +1427,37 @@ local function positionReady(snapshot)
     if typed < 2 then return false, "too few pieces" end
     if whiteKing ~= 1 or blackKing ~= 1 then return false, "invalid king count" end
     return true
+end
+
+local function showAlternativeArrow(result)
+    local alternative = result and result.alternative
+    if type(alternative) ~= "string" or alternative == result.bestmove or #alternative < 4 then
+        return
+    end
+    local kind = promotionNames[alternative:sub(5, 5):lower()]
+    local label = kind and "PROMOTE TO " .. string.upper(kind) or nil
+    showArrow(alternative:sub(1, 2), alternative:sub(3, 4), Color3.fromRGB(70, 140, 255), label)
+end
+
+-- A scan can briefly contain only the pieces that have finished animating.
+-- Never let that transient snapshot advance the chess state: doing so creates
+-- phantom captures, bad FENs, and false repetition counts.  A fresh starting
+-- board is allowed through its own position classifier because its token
+-- identities may have been recreated by the game UI.
+local function snapshotIsComplete(snapshot)
+    if type(snapshot) ~= "table" then return false end
+    local count, whiteKing, blackKing = 0, 0, 0
+    for token in pairs(snapshot) do
+        count = count + 1
+        local piece = pieceTypes[token]
+        if not piece then
+            local atStart = isStartingPosition(snapshot)
+            return atStart == true
+        end
+        if piece == "White King" then whiteKing = whiteKing + 1 end
+        if piece == "Black King" then blackKing = blackKing + 1 end
+    end
+    return count >= 2 and whiteKing == 1 and blackKing == 1
 end
 local function askStockfish(fen, avoidMoves, includeAlternative)
     local request = {fen=fen, strength=STRENGTH, style=PLAY_STYLE, engine=ENGINE, analysis_time=0.1, max_stockfish=MAX_STOCKFISH}
@@ -1753,6 +1799,50 @@ local function settleSnapshot(firstSnapshot)
     return stableScans >= SETTLE_STABLE_SCANS, latest
 end
 
+-- Keep arrow/input locals out of the large board-transition loop. Matcha's
+-- Luau compiler has a 200-register limit for one function scope.
+local function presentAnalysis(result, confirmed, premove, fen)
+    local fromSquare = result.bestmove:sub(1, 2)
+    local toSquare = result.bestmove:sub(3, 4)
+    local wantedPiece = "Unknown piece"
+    for token, square in pairs(confirmed) do
+        if square == fromSquare and pieceTypes[token] then
+            wantedPiece = pieceTypes[token]
+            break
+        end
+    end
+    local promotion = result.bestmove:sub(5, 5):lower()
+    local promotionKind = promotionNames[promotion]
+    local suffix = promotionKind and " (promote to " .. promotionKind .. ")" or ""
+    local message = string.format("Move %s: %s -> %s%s", wantedPiece, fromSquare, toSquare, suffix)
+    removeArrow()
+    if not boardCenters[fromSquare] or not boardCenters[toSquare] then pcall(scan) end
+    showArrow(fromSquare, toSquare, primaryArrowColor(whiteToMove), promotionKind and "PROMOTE TO " .. string.upper(promotionKind) or nil)
+    showPrimaryTileOutlines(fromSquare, toSquare)
+    if not premove and SECOND_MOVE_ENABLED then showAlternativeArrow(result) end
+    if not premove then
+        task.wait(AUTO_MOVE_ARROW_HOLD)
+        if not autoMoveBest(fromSquare, toSquare, promotionKind) then
+            if blockedMoveFen == fen and blockedMoveUci == result.bestmove then
+                blockedMoveAttempts = blockedMoveAttempts + 1
+            else
+                blockedMoveFen, blockedMoveUci = fen, result.bestmove
+                blockedMoveAttempts = 1
+            end
+            initialAnalysisPending = true
+            analysisRetryAt = tick() + 0.12
+            previous = confirmed
+            return true
+        end
+        awaitingOpponentMove = true
+        whiteToMove = PLAY_AS == "Black"
+    end
+    local engineName = ENGINE == "maia" and "Maia" or "Stockfish"
+    local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Render")
+    print("[" .. engineName .. " " .. backend .. "] " .. message)
+    return false
+end
+
 while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
     local autoMoveKeyDown = false
     pcall(function() autoMoveKeyDown = iskeypressed(AUTO_MOVE_HOTKEY) end)
@@ -1782,7 +1872,11 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         showAutoMoveSplash(AUTO_MOVE)
     end
     autoMoveDelayKeyWasDown = autoMoveDelayKeyDown
-    local gameOver = gameOverDetected()
+    local gameOver = gameOverLatched
+    if tick() - lastGameOverCheck >= gameOverCheckInterval then
+        lastGameOverCheck = tick()
+        gameOver = gameOverDetected()
+    end
     if gameOver then
         if not gameOverLatched then
             gameOverLatched = true
@@ -1858,6 +1952,12 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     rejectedFen = nil
                     lastProcessedMoveUci, lastProcessedMoveAt = nil, 0
                     lastPlayedUci = nil
+                    -- A previous mid-game restore can leave the import gate
+                    -- active across a new game.  Once the side detector has
+                    -- identified the current board, the normal stable-scan
+                    -- path must be allowed to initialize it again.
+                    awaitingImport = false
+                    pendingFen = nil
                     positionCounts = {}
                     whiteToMove = true
                     halfmove, fullmove = 0, 1
@@ -2034,6 +2134,12 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             continue
         end
     elseif awaitingImport then
+        continue
+    end
+    -- Do not analyze or process moves from a partially rendered board.  The
+    -- scan loop will retry after the animation/UI rebuild completes.
+    if success and not snapshotIsComplete(current) then
+        analysisRetryAt = tick() + SETTLE_DELAY
         continue
     end
     if initialAnalysisPending and not awaitingOpponentMove then
@@ -2284,6 +2390,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     fullmove = fullmove + 1
                 end
                 lastPlayedUci = playedUci
+                debugDetection(confirmed, "after turn update", halfmove, fullmove)
                 local repetitionCount, repetitionKey = recordPosition(confirmed)
                 saveCachedFen(makeFen(confirmed, pieceTypes, whiteToMove, halfmove, fullmove))
                 if repetitionCount >= 2 and (repetitionKey ~= lastRepetitionWarningKey or repetitionCount ~= lastRepetitionWarningCount) then
@@ -2340,6 +2447,9 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     if result then
                         local fromSquare = result.bestmove:sub(1, 2)
                         local toSquare = result.bestmove:sub(3, 4)
+                        if DEBUG_DETECTION then
+                            print("[DBG Move] best=" .. tostring(result.bestmove) .. " source=" .. tostring(fromSquare) .. " target=" .. tostring(toSquare))
+                        end
                         local sourceMatchesSide = false
                         for token, square in pairs(confirmed) do
                             if square == fromSquare and pieceTypes[token]
@@ -2356,51 +2466,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                         end
                     end
                     if result then
-                        local fromSquare = result.bestmove:sub(1, 2)
-                        local toSquare = result.bestmove:sub(3, 4)
-                        local wantedPiece = "Unknown piece"
-                        for token, square in pairs(confirmed) do
-                            if square == fromSquare and pieceTypes[token] then
-                                wantedPiece = pieceTypes[token]
-                                break
-                            end
-                        end
-                        local promotion = result.bestmove:sub(5, 5):lower()
-                        local suffix = promotionNames[promotion] and " (promote to " .. promotionNames[promotion] .. ")" or ""
-                        local message = string.format("Move %s: %s -> %s%s", wantedPiece, fromSquare, toSquare, suffix)
-                        removeArrow()
-                        if not boardCenters[fromSquare] or not boardCenters[toSquare] then
-                            pcall(scan)
-                        end
-                        local promotionLabel = promotionNames[promotion] and "PROMOTE TO " .. string.upper(promotionNames[promotion]) or nil
-                        showArrow(fromSquare, toSquare, primaryArrowColor(whiteToMove), promotionLabel)
-                        showPrimaryTileOutlines(fromSquare, toSquare)
-                        if not premove and SECOND_MOVE_ENABLED and result.alternative and result.alternative ~= result.bestmove then
-                            local altPromotion = promotionNames[result.alternative:sub(5, 5):lower()]
-                            local altLabel = altPromotion and "PROMOTE TO " .. string.upper(altPromotion) or nil
-                            showArrow(result.alternative:sub(1, 2), result.alternative:sub(3, 4), Color3.fromRGB(70, 140, 255), altLabel)
-                        end
-                        if not premove then
-                            task.wait(AUTO_MOVE_ARROW_HOLD)
-                            local moved = autoMoveBest(fromSquare, toSquare, promotionNames[promotion])
-                            if not moved then
-                                if blockedMoveFen == fen and blockedMoveUci == result.bestmove then
-                                    blockedMoveAttempts = blockedMoveAttempts + 1
-                                else
-                                    blockedMoveFen, blockedMoveUci = fen, result.bestmove
-                                    blockedMoveAttempts = 1
-                                end
-                                initialAnalysisPending = true
-                                analysisRetryAt = tick() + 0.12
-                                previous = confirmed
-                                continue
-                            end
-                            awaitingOpponentMove = true
-                            whiteToMove = PLAY_AS == "Black"
-                        end
-                        local engineName = ENGINE == "maia" and "Maia" or "Stockfish"
-                        local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Render")
-                        print("[" .. engineName .. " " .. backend .. "] " .. message)
+                        if presentAnalysis(result, confirmed, premove, fen) then continue end
                     elseif errorMessage then
                         local errorText = string.lower(tostring(errorMessage))
                         if string.find(errorText, "illegal") or string.find(errorText, "invalid fen") then
