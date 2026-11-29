@@ -46,8 +46,9 @@ local gameOverCheckInterval = 0.25
 local gameOverLatched = false
 local AUTO_MOVE_ARROW_HOLD = 0.30
 local AUTO_MOVE_CONFIRM_WAIT = 2.0
-local AUTO_MOVE_MIN_DELAY = 0.05
-local AUTO_MOVE_MAX_DELAY = 0.58
+local AUTO_MOVE_MIN_DELAY = 0.35
+local AUTO_MOVE_MAX_DELAY = 0.8
+local queueState = {enabled=false, mode="Blitz", time="3|2", submitted=false, lastAttempt=0}
 local analysisRefreshRequested = false
 local TARGET_ELO = nil
 local OPENING_NAME = "Automatic"
@@ -202,6 +203,116 @@ local function gameOverDetected()
             or string.find(text, "time out", 1, true) ~= nil
     end)
     return detected
+end
+
+local function clickQueueText(text)
+    local ok, clicked = pcall(function()
+        local gui = player and player:FindFirstChildOfClass("PlayerGui")
+        local chess = gui and gui:FindFirstChild("ChessUI")
+        local root = chess and chess:FindFirstChild("Root")
+        local side = root and root:FindFirstChild("Side")
+        local panel = side and side:FindFirstChild("Panel")
+        local body = panel and panel:FindFirstChild("Body")
+        local home = body and body:FindFirstChild("Home")
+        local list = home and home:FindFirstChild("ScrollingFrame")
+        if not list then return false end
+        for _, button in ipairs(list:GetDescendants()) do
+            if button.ClassName == "TextButton" then
+                for _, label in ipairs(button:GetDescendants()) do
+                    if label.ClassName == "TextLabel" and tostring(label.Text) == text then
+                        local pos = label.AbsolutePosition
+                        mousemoveabs(math.floor(pos.X + 12), math.floor(pos.Y + 10))
+                        task.wait(0.08)
+                        mouse1click()
+                        task.wait(0.12)
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end)
+    return ok and clicked == true
+end
+
+local function ensurePlayTab()
+    local ok, clicked = pcall(function()
+        local gui = player and player:FindFirstChildOfClass("PlayerGui")
+        local chess = gui and gui:FindFirstChild("ChessUI")
+        local root = chess and chess:FindFirstChild("Root")
+        local nav = root and root:FindFirstChild("Nav")
+        local dock = nav and nav:FindFirstChild("Dock")
+        local play = dock and dock:FindFirstChild("play")
+        if not play then return false end
+        local pos = play.AbsolutePosition
+        mousemoveabs(math.floor(pos.X + 25), math.floor(pos.Y + 15))
+        task.wait(0.08)
+        mouse1click()
+        task.wait(0.18)
+        return true
+    end)
+    return ok and clicked == true
+end
+
+local function clickNewGameButton()
+    local ok, clicked = pcall(function()
+        local gui = player and player:FindFirstChildOfClass("PlayerGui")
+        local chess = gui and gui:FindFirstChild("ChessUI")
+        local root = chess and chess:FindFirstChild("Root")
+        local side = root and root:FindFirstChild("Side")
+        local panel = side and side:FindFirstChild("Panel")
+        local body = panel and panel:FindFirstChild("Body")
+        local gamePanel = body and body:FindFirstChild("Game")
+        local actions = gamePanel and gamePanel:FindFirstChild("Actions")
+        if not actions then return false end
+        local target
+        for _, label in ipairs(actions:GetDescendants()) do
+            if label.ClassName == "TextLabel" and tostring(label.Text) == "New Game" then
+                target = label
+                break
+            end
+        end
+        if not target then return false end
+        local pos = target.AbsolutePosition
+        -- Matcha reports zero-sized text labels for this UI.  Use a lower
+        -- point inside the button and the same hit-test nudge as chess moves.
+        local x, y = math.floor(pos.X + 18), math.floor(pos.Y + 25)
+        mousemoveabs(x + 2, y + 1)
+        task.wait(0.01)
+        mousemoveabs(x - 2, y - 1)
+        task.wait(0.01)
+        mousemoveabs(x, y)
+        task.wait(0.10)
+        mouse1click()
+        task.wait(0.25)
+        return true
+    end)
+    return ok and clicked == true
+end
+
+local function autoQueueStep(gameOver)
+    if not queueState.enabled then
+        queueState.submitted = false
+        return
+    end
+    if not gameOver then
+        if queueState.submitted and tick() - queueState.lastAttempt > 5 then queueState.submitted = false end
+        return
+    end
+    if queueState.submitted or tick() - queueState.lastAttempt < 2 then return end
+    queueState.lastAttempt = tick()
+    if clickNewGameButton() then
+        queueState.submitted = true
+        print("[Chess Queue] New Game requested")
+        return
+    end
+    if not ensurePlayTab() then return end
+    clickQueueText(queueState.mode)
+    clickQueueText(queueState.time)
+    if clickQueueText("Find a Match") then
+        queueState.submitted = true
+        print("[Chess Queue] Searching: " .. queueState.mode .. " " .. queueState.time)
+    end
 end
 local applyPlayAs
 local newGameRequested = false
@@ -534,9 +645,23 @@ local function setupInterfaceChoice()
     end})
     game:AddToggle({Title="Auto-start auto-move", Default=AUTO_START_AUTO_MOVE, Callback=function(value)
         AUTO_START_AUTO_MOVE = value == true
+        AUTO_MOVE = AUTO_START_AUTO_MOVE
+        analysisRefreshRequested = true
         pcall(function()
             writefile(AUTO_START_FILE, HttpService:JSONEncode({auto_start=AUTO_START_AUTO_MOVE}))
         end)
+    end})
+    game:AddToggle({Title="Auto Queue after game", Default=queueState.enabled, Callback=function(value)
+        queueState.enabled = value == true
+        queueState.submitted = false
+    end})
+    game:AddDropdown({Title="Queue mode", Options={"Bullet","Blitz","Rapid"}, Default=queueState.mode, Callback=function(value)
+        queueState.mode = value
+        queueState.submitted = false
+    end})
+    game:AddDropdown({Title="Queue time", Options={"3 min","3|2","5 min"}, Default=queueState.time, Callback=function(value)
+        queueState.time = value
+        queueState.submitted = false
     end})
     game:AddSlider({Title="Auto-move minimum delay", Min=0.01, Max=1.00, Step=0.01, Default=AUTO_MOVE_MIN_DELAY, Callback=function(value)
         AUTO_MOVE_MIN_DELAY = math.max(0.01, math.min(AUTO_MOVE_MAX_DELAY, tonumber(value) or AUTO_MOVE_MIN_DELAY))
@@ -742,6 +867,18 @@ if not useCustomUI and UI and UI.AddTab then
         settings:Combo("chess_premove", "Premove", {"Off", "On"}, 0, function(_, text)
             SHOW_OUT_OF_TURN = text == "On"
             analysisRefreshRequested = true
+        end)
+        settings:Combo("chess_auto_queue", "Auto Queue after game", {"Off", "On"}, 0, function(_, text)
+            queueState.enabled = text == "On"
+            queueState.submitted = false
+        end)
+        settings:Combo("chess_queue_mode", "Queue mode", {"Bullet", "Blitz", "Rapid"}, 1, function(_, text)
+            queueState.mode = text
+            queueState.submitted = false
+        end)
+        settings:Combo("chess_queue_time", "Queue time", {"3 min", "3|2", "5 min"}, 1, function(_, text)
+            queueState.time = text
+            queueState.submitted = false
         end)
         settings:Text("Controls: Right Shift closes menu | F3 stops/starts auto-play")
         settings:Combo("chess_opening", "Opening", {"Automatic", "Italian Game", "Sicilian Defense", "French Defense", "Caro-Kann Defense", "Alien Gambit", "Queen's Gambit", "King's Indian Defense", "English Opening"}, 0, function(_, text)
@@ -1843,6 +1980,7 @@ local function presentAnalysis(result, confirmed, premove, fen)
     return false
 end
 
+local function runDetectionLoop()
 while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
     local autoMoveKeyDown = false
     pcall(function() autoMoveKeyDown = iskeypressed(AUTO_MOVE_HOTKEY) end)
@@ -1886,8 +2024,17 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             showAutoMoveSplash(false)
         end
     else
+        if gameOverLatched and AUTO_START_AUTO_MOVE then
+            AUTO_MOVE = true
+            initialAnalysisPending = true
+            analysisRetryAt = 0
+            lastAnalysisFen = nil
+            blockedMoveFen, blockedMoveUci, blockedMoveAttempts = nil, nil, 0
+            showAutoMoveSplash(true)
+        end
         gameOverLatched = false
     end
+    autoQueueStep(gameOver)
     checkAnnouncement()
     if customUI and useCustomUI then customUI:step() end
     if not useCustomUI and UI and UI.GetValue then
@@ -1982,6 +2129,20 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
     if success and calibrationActive then
         updateVisualCalibration()
         continue
+    end
+    if newGameRequested and success then
+        -- Re-arm all gates before classifying the first board of the new game.
+        -- This is especially important after several completed games, where
+        -- the prior game may have left the analysis loop waiting for an
+        -- opponent transition or latched on game-over.
+        awaitingImport = false
+        pendingFen = nil
+        awaitingOpponentMove = false
+        gameOverLatched = false
+        initialAnalysisPending = true
+        analysisRetryAt = 0
+        lastAnalysisFen = nil
+        removeArrow()
     end
     if openingRefreshRequested and success then
         local atStart, detectedTypes = isStartingPosition(current)
@@ -2485,6 +2646,10 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         end
     end
 end
+end
+
+runDetectionLoop()
+
 
 
 
