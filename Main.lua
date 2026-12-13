@@ -15,10 +15,10 @@ local SCAN_DELAY = 0.04
 local COLOR_DETECT_INTERVAL = 1.0
 local SETTLE_DELAY = 0.025
 local SETTLE_STABLE_SCANS = 3
-local API_URL = "https://rochess-gateway-seven.vercel.app/api/analyze"
-local STATUS_URL = "https://rochess-gateway-seven.vercel.app/api/health"
+local API_URL = "https://rochess-gateway.vercel.app/api/analyze"
+local STATUS_URL = "https://rochess-gateway.vercel.app/api/health"
 local STATUS_INTERVAL = 10
-local API_KEY = ""
+local API_KEY = "97ec8bdc25860afd5cde33a55b20cbf3"
 local STRENGTH = "high"
 local PLAY_STYLE = "standard"
 local ENGINE = "stockfish"
@@ -1740,6 +1740,7 @@ local initialAnalysisEarliest = tick() + 0.12
 local awaitingOpponentMove = false
 local stockfishOnline = true
 local previousWasStartingPosition = false
+
 do
     local atStart, startTypes = isStartingPosition(previous)
     previousWasStartingPosition = atStart
