@@ -50,6 +50,7 @@ local AUTO_MOVE_MIN_DELAY = 0.35
 local AUTO_MOVE_MAX_DELAY = 0.8
 local queueState = {enabled=false, mode="Blitz", time="3|2", submitted=false, lastAttempt=0}
 local analysisRefreshRequested = false
+local lastMateNoticeKey = nil
 local TARGET_ELO = nil
 local OPENING_NAME = "Automatic"
 local openingActive = false
@@ -91,6 +92,7 @@ local startupSplashSubtitle
 local startupSplashDelayStatus
 local startupSplashMenuHint
 local startupSplashShiftHint
+local startupSplashMateStatus
 
 local function showAutoMoveSplash(enabled)
     pcall(function()
@@ -99,7 +101,9 @@ local function showAutoMoveSplash(enabled)
         if startupSplashDelayStatus then startupSplashDelayStatus:Remove() end
         if startupSplashMenuHint then startupSplashMenuHint:Remove() end
         if startupSplashShiftHint then startupSplashShiftHint:Remove() end
+        if startupSplashMateStatus then startupSplashMateStatus:Remove() end
         startupSplash = Drawing.new("Text")
+        startupSplashMateStatus = Drawing.new("Text")
         startupSplashSubtitle = Drawing.new("Text")
         startupSplashMenuHint = Drawing.new("Text")
         local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
@@ -113,6 +117,13 @@ local function showAutoMoveSplash(enabled)
         startupSplash.Outline = true
         startupSplash.Center = false
         startupSplash.Visible = true
+        startupSplashMateStatus.Text = ""
+        startupSplashMateStatus.Position = Vector2.new(x, 76)
+        startupSplashMateStatus.Size = 22
+        startupSplashMateStatus.Color = Color3.fromRGB(255, 220, 70)
+        startupSplashMateStatus.Outline = true
+        startupSplashMateStatus.Center = false
+        startupSplashMateStatus.Visible = false
         startupSplashDelayStatus = Drawing.new("Text")
         startupSplashDelayStatus.Text = AUTO_MOVE_DELAY_ENABLED and "DELAY ON" or "DELAY OFF"
         startupSplashDelayStatus.Position = Vector2.new(x, 145)
@@ -165,6 +176,10 @@ local function showAutoMoveSplash(enabled)
             if startupSplashShiftHint then
                 pcall(function() startupSplashShiftHint:Remove() end)
                 startupSplashShiftHint = nil
+            end
+            if startupSplashMateStatus then
+                pcall(function() startupSplashMateStatus:Remove() end)
+                startupSplashMateStatus = nil
             end
         end)
     end)
@@ -442,9 +457,9 @@ local function showArrow(fromSquare, toSquare, color, labelText)
     local label
     if labelText and labelText ~= "" then
         label = Drawing.new("Text")
-        label.Text = labelText
-        label.Position = Vector2.new(toPoint.X, toPoint.Y + 22)
-        label.Size = 18
+        label.Text = tostring(labelText):gsub("PROMOTE TO ", "PROMOTE: ")
+        label.Position = Vector2.new(toPoint.X, toPoint.Y - 28)
+        label.Size = 14
         label.Center = true
         label.Outline = true
         label.Color = Color3.fromRGB(255, 245, 80)
@@ -861,7 +876,7 @@ if not useCustomUI and UI and UI.AddTab then
         settings:Combo("chess_second_move", "Second best move", {"Off", "On"}, 1, function(_, text)
             SECOND_MOVE_ENABLED = text == "On"
         end)
-        settings:Combo("chess_max_stockfish", "Max Stockfish (depth 21)", {"Off", "On"}, 0, function(_, text)
+        settings:Combo("chess_max_stockfish", "Max Stockfish (depth 16)", {"Off", "On"}, 0, function(_, text)
             MAX_STOCKFISH = text == "On"
         end)
         settings:Combo("chess_premove", "Premove", {"Off", "On"}, 0, function(_, text)
@@ -1597,6 +1612,9 @@ local function snapshotIsComplete(snapshot)
     return count >= 2 and whiteKing == 1 and blackKing == 1
 end
 local function askStockfish(fen, avoidMoves, includeAlternative)
+    -- Let the gateway choose the depth for the selected strength.  Sending a
+    -- fixed depth here made Low/Medium behave like High, and hard-coding
+    -- max_stockfish=false made the Max Stockfish setting ineffective.
     local request = {fen=fen, strength=STRENGTH, style=PLAY_STYLE, engine=ENGINE, analysis_time=0.1, max_stockfish=MAX_STOCKFISH}
     if includeAlternative == nil then includeAlternative = SECOND_MOVE_ENABLED end
     if includeAlternative then request.include_alternative = true end
@@ -1607,10 +1625,17 @@ local function askStockfish(fen, avoidMoves, includeAlternative)
     headers = { ["X-RoChess-Session"] = ROCHESS_SESSION, ["X-RoChess-Device"] = DEVICE_ID }
     if API_KEY ~= "" then headers["X-API-Key"] = API_KEY end
     local raw = httppost(API_URL, body, "application/json", headers)
-    if raw == "" then return nil, "No response from the public Render API" end
+    if raw == "" then return nil, "No response from the RoChess gateway" end
     local ok, result = pcall(function() return HttpService:JSONDecode(raw) end)
     if not ok or type(result) ~= "table" then return nil, "Invalid API response: " .. tostring(raw) end
-    if not result.bestmove then return nil, result.detail or "API returned no best move" end
+    if not result.bestmove then
+        local detail = result.detail or result.error or "API returned no best move"
+        if type(detail) == "table" then
+            local okDetail, textDetail = pcall(function() return HttpService:JSONEncode(detail) end)
+            detail = okDetail and textDetail or "API returned a structured error"
+        end
+        return nil, tostring(detail)
+    end
     return result
 end
 
@@ -1766,6 +1791,7 @@ local function resetForNewGame(snapshot, atStartingPosition, detectedTypes)
     pendingFen = nil
     pendingPromotion = nil
     positionCounts = {}
+    lastMateNoticeKey = nil
     lastPlayedUci = nil
     blockedMoveFen, blockedMoveUci, blockedMoveAttempts = nil, nil, 0
     rejectedFen = nil
@@ -1797,6 +1823,33 @@ local function updateStockfishStatus(online, detail)
     end
 end
 
+local function reportMateDistance(result, fen)
+    local mate = tonumber(result and result.mate)
+    if not mate then
+        lastMateNoticeKey = nil
+        if startupSplashMateStatus then startupSplashMateStatus.Visible = false end
+        return
+    end
+    local key = tostring(fen) .. "|" .. tostring(mate)
+    if key == lastMateNoticeKey then return end
+    lastMateNoticeKey = key
+    local moves = math.abs(mate)
+    local text
+    if mate > 0 then
+        if moves == 1 then
+            text = "CHECKMATE NEXT MOVE"
+        else
+            text = "FORCED MATE IN " .. tostring(moves) .. " MOVE" .. (moves == 1 and "" or "S")
+        end
+    else
+        text = "OPPONENT HAS FORCED MATE IN " .. tostring(moves) .. " MOVE" .. (moves == 1 and "" or "S")
+    end
+    if startupSplashMateStatus then
+        startupSplashMateStatus.Text = text
+        startupSplashMateStatus.Visible = true
+    end
+end
+
 describeAnalysisError = function(errorMessage)
     local message = tostring(errorMessage or "No best move returned")
     local lower = string.lower(message)
@@ -1821,6 +1874,7 @@ local function recommend(snapshot, previewOnly)
         return false
     end
     local analysisWhiteToMove = previewOnly and (PLAY_AS == "White") or (not previewOnly and whiteToMove)
+    local expectedColor = analysisWhiteToMove and "White" or "Black"
     local premove = previewOnly or isPremovePosition(whiteToMove)
     local fen = makeFen(snapshot, pieceTypes, analysisWhiteToMove, halfmove, fullmove)
     if rejectedFen == fen then
@@ -1857,16 +1911,18 @@ local function recommend(snapshot, previewOnly)
     local sourceMatchesSide = false
     for token, square in pairs(snapshot) do
         if square == fromSquare and pieceTypes[token]
-            and pieceTypes[token]:sub(1, 5) == PLAY_AS then
+            and pieceTypes[token]:sub(1, 5) == expectedColor then
             sourceMatchesSide = true
             break
         end
     end
-    if (PLAY_AS == "White" or PLAY_AS == "Black") and not sourceMatchesSide then
+    if not sourceMatchesSide then
         print("[Chess Detect] Ignored move from wrong-colored piece: " .. tostring(result.bestmove))
+        rejectedFen = fen
         analysisRetryAt = tick() + 0.15
         return false
     end
+    reportMateDistance(result, fen)
     local wantedPiece = "Unknown piece"
     for token, square in pairs(snapshot) do
         if square == fromSquare and pieceTypes[token] then
@@ -1914,7 +1970,7 @@ local function recommend(snapshot, previewOnly)
         whiteToMove = PLAY_AS == "Black"
     end
     local engineName = ENGINE == "maia" and "Maia" or "Stockfish"
-    local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Render")
+    local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Stockfish")
     print("[" .. engineName .. " " .. backend .. "] " .. message)
     return true
 end
@@ -1976,7 +2032,7 @@ local function presentAnalysis(result, confirmed, premove, fen)
         whiteToMove = PLAY_AS == "Black"
     end
     local engineName = ENGINE == "maia" and "Maia" or "Stockfish"
-    local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Render")
+    local backend = result.backend == "opening" and "Opening" or (result.backend == "local" and "Local" or "Stockfish")
     print("[" .. engineName .. " " .. backend .. "] " .. message)
     return false
 end
@@ -2107,6 +2163,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     awaitingImport = false
                     pendingFen = nil
                     positionCounts = {}
+                    lastMateNoticeKey = nil
                     whiteToMove = true
                     halfmove, fullmove = 0, 1
                     castlingRights, enPassantTarget = "KQkq", "-"
@@ -2188,6 +2245,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             atStartingPosition = count == 32
         end
         positionCounts = {}
+        lastMateNoticeKey = nil
         lastPlayedUci = nil
         lastProcessedMoveUci, lastProcessedMoveAt = nil, 0
         previous = current
@@ -2204,8 +2262,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         initialAnalysisPending = true
         awaitingOpponentMove = false
         pendingFen = nil
-            moveHistory = {}
-            openingActive = false
         importStatus = "New game ready"
         removeArrow()
         newGameRequested = false
@@ -2225,6 +2281,7 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
             previous = current
             whiteToMove = side
             positionCounts = {}
+            lastMateNoticeKey = nil
             lastPlayedUci = nil
             lastProcessedMoveUci, lastProcessedMoveAt = nil, 0
             recordPosition(current)
@@ -2308,9 +2365,16 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
         local shouldAnalyze = not AUTO_DETECT_COLOR and (SHOW_OUT_OF_TURN or PLAY_AS == "Any"
             or (PLAY_AS == "White" and whiteToMove)
             or (PLAY_AS == "Black" and not whiteToMove)
-            or (PLAY_AS == "Black" and whiteToMove))
+            or (AUTO_MOVE and PLAY_AS == "Black" and whiteToMove))
         if shouldAnalyze then
-            local previewOnly = PLAY_AS == "Black" and whiteToMove
+            -- When showing an out-of-turn recommendation, always request the
+            -- selected side's position.  The old expression only handled
+            -- Black, so White could receive a legal Black move when Premove
+            -- was enabled.
+            local previewOnly = (SHOW_OUT_OF_TURN and (
+                (PLAY_AS == "White" and not whiteToMove)
+                or (PLAY_AS == "Black" and whiteToMove)
+            )) or (AUTO_MOVE and PLAY_AS == "Black" and whiteToMove)
             if tick() >= initialAnalysisEarliest and tick() >= analysisRetryAt and recommend(previous, previewOnly) then
                 initialAnalysisPending = false
             end
@@ -2568,8 +2632,6 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                     or (PLAY_AS == "White" and whiteToMove)
                     or (PLAY_AS == "Black" and not whiteToMove)
                 if not yourTurn then
-                    -- Keep the last confirmed arrow visible while waiting for
-                    -- the opponent. A new confirmed position replaces it.
                     previous = confirmed
                     continue
                 end
@@ -2612,15 +2674,16 @@ while sessionAlive and _G.__ROCHESS_SESSION == ROCHESS_SESSION do
                         if DEBUG_DETECTION then
                             print("[DBG Move] best=" .. tostring(result.bestmove) .. " source=" .. tostring(fromSquare) .. " target=" .. tostring(toSquare))
                         end
+                        local expectedColor = sideForAnalysis(whiteToMove) and "White" or "Black"
                         local sourceMatchesSide = false
                         for token, square in pairs(confirmed) do
                             if square == fromSquare and pieceTypes[token]
-                                and pieceTypes[token]:sub(1, 5) == PLAY_AS then
+                                and pieceTypes[token]:sub(1, 5) == expectedColor then
                                 sourceMatchesSide = true
                                 break
                             end
                         end
-                        if (PLAY_AS == "White" or PLAY_AS == "Black") and not sourceMatchesSide then
+                        if not sourceMatchesSide then
                             print("[Chess Detect] Ignored wrong-colored result: " .. tostring(result.bestmove))
                             initialAnalysisPending = true
                             analysisRetryAt = tick() + 0.15
