@@ -1181,16 +1181,53 @@ local function getToken(piece)
 end
 
 local function refreshBoardGeometry(squareFolder)
-    local squares, byIndex = {}, {}
-    for _, square in ipairs(squareFolder:GetChildren()) do
-        local index = tonumber(square.Name:match("^S(%d+)$"))
-        if index and index >= 1 and index <= 64 then
+    local squares, byIndex, children = {}, {}, squareFolder:GetChildren()
+    local usedIndex = {}
+    local namedCount = 0
+    for _, square in ipairs(children) do
+        local index = tonumber(tostring(square.Name):match("^S(%d+)$"))
+        if not index then
+            local file, rank = tostring(square.Name):lower():match("^([a-h])([1-8])$")
+            if file and rank then
+                index = (tonumber(rank) - 1) * 8 + (string.byte(file) - string.byte("a") + 1)
+            end
+        end
+        if index and index >= 1 and index <= 64 and not usedIndex[index] then
             local p, size = square.AbsolutePosition, square.AbsoluteSize
-            squares[#squares + 1] = {index=index, x=p.X, y=p.Y, w=size.X, h=size.Y}
+            squares[#squares + 1] = {index=index, object=square, x=p.X, y=p.Y, w=size.X, h=size.Y}
             byIndex[index] = squares[#squares]
+            usedIndex[index] = true
+            namedCount = namedCount + 1
         end
     end
-    assert(#squares == 64, "Expected 64 squares named S1 through S64.")
+    -- Some RoChess builds rename the 64 square objects. In that layout the
+    -- Squares folder itself is ordered from index 1 through index 64.
+    if namedCount ~= 64 then
+        local boardChildren = {}
+        for _, square in ipairs(children) do
+            local className = tostring(square.ClassName)
+            if className == "Frame" and square.Name ~= "Highlights" and square.Name ~= "Variant" then
+                boardChildren[#boardChildren + 1] = square
+            end
+        end
+        if #boardChildren == 64 then
+            squares, byIndex = {}, {}
+            for index, square in ipairs(boardChildren) do
+                local p, size = square.AbsolutePosition, square.AbsoluteSize
+                squares[index] = {index=index, object=square, x=p.X, y=p.Y, w=size.X, h=size.Y}
+                byIndex[index] = squares[index]
+            end
+        end
+    end
+    if #squares ~= 64 and namedCount ~= 64 and #children == 64 then
+        squares, byIndex, usedIndex = {}, {}, {}
+        for index, square in ipairs(children) do
+            local p, size = square.AbsolutePosition, square.AbsoluteSize
+            squares[index] = {index=index, object=square, x=p.X, y=p.Y, w=size.X, h=size.Y}
+            byIndex[index] = squares[index]
+        end
+    end
+    assert(#squares == 64, "Expected 64 board squares in the Squares folder.")
     local first = byIndex[1]
     local spacing = first and math.min(first.w, first.h) or 0
     if spacing < 4 and byIndex[2] then
@@ -1217,7 +1254,7 @@ local function refreshBoardGeometry(squareFolder)
         local width = square.w >= 4 and square.w or spacing
         local height = square.h >= 4 and square.h or spacing
         boardCenters[squareName(square.index)] = Vector2.new(square.x + width / 2, square.y + height / 2)
-        boardSquareObjects[squareName(square.index)] = squareFolder:FindFirstChild("S" .. tostring(square.index))
+        boardSquareObjects[squareName(square.index)] = square.object
     end
     local firstSquare = byIndex[1]
     local lastSquare = byIndex[64]
