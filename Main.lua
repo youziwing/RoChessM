@@ -2750,8 +2750,3 @@ end
 end
 
 runDetectionLoop()
-
-
-
-
-
